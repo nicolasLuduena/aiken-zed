@@ -49,7 +49,7 @@ impl AikenExtension {
             },
             os = match platform {
                 zed::Os::Mac => "apple-darwin",
-                zed::Os::Linux => "unknown-linux-gnu",
+                zed::Os::Linux => "unknown-linux-musl",
                 zed::Os::Windows => "pc-windows-msvc",
             },
             ext = match platform {
@@ -102,6 +102,11 @@ impl AikenExtension {
                 }
             }
         }
+
+        zed::set_language_server_installation_status(
+            language_server_id,
+            &zed::LanguageServerInstallationStatus::None,
+        );
 
         self.cached_mux_path = Some(binary_path.clone());
         Ok(binary_path)
@@ -169,17 +174,25 @@ impl zed::Extension for AikenExtension {
         let aiken_bin = self.resolve_aiken_binary(worktree);
 
         if !direct_lsp {
-            if let Ok(mux_path) = self.resolve_mux_binary(language_server_id, worktree) {
-                let mut args = vec!["--stdio".to_string()];
-                if let Some(ref aiken_path) = aiken_bin {
-                    args.push("--aiken".to_string());
-                    args.push(aiken_path.clone());
+            match self.resolve_mux_binary(language_server_id, worktree) {
+                Ok(mux_path) => {
+                    let mut args = vec!["--stdio".to_string()];
+                    if let Some(ref aiken_path) = aiken_bin {
+                        args.push("--aiken".to_string());
+                        args.push(aiken_path.clone());
+                    }
+                    return Ok(zed::Command {
+                        command: mux_path,
+                        args,
+                        env,
+                    });
                 }
-                return Ok(zed::Command {
-                    command: mux_path,
-                    args,
-                    env,
-                });
+                Err(_) => {
+                    zed::set_language_server_installation_status(
+                        language_server_id,
+                        &zed::LanguageServerInstallationStatus::None,
+                    );
+                }
             }
         }
 

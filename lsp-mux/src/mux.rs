@@ -2,7 +2,7 @@ use crate::child::{format_standalone, ChildLsp, MuxEvent};
 use crate::project::{
     discover_workspace_projects, extract_text_document_uri, extract_workspace_roots,
     find_project_root, is_dependency_file, normalize_file_uri, normalize_uris_in_value,
-    project_label, uri_to_path,
+    path_to_uri, project_label, uri_to_path,
 };
 use crate::rpc;
 use crate::symbols;
@@ -121,8 +121,31 @@ impl MuxState {
         if !self.discovered_projects.contains(&root) {
             self.discovered_projects.push(root.clone());
         }
-        let is_dep = is_dependency_file(&path, &root);
-        Some((root, is_dep))
+        let canonical_file = fs::canonicalize(&path).unwrap_or(path);
+        // `aiken lsp`'s `uri_to_module_name` expects files under a subdirectory (e.g. `lib/...`,
+        // `validators/...`, `env/...`) and panics on root-level `.ak` files or `build/packages/*`.
+        let shallow_or_dep = is_dependency_file(&canonical_file, &root)
+            || canonical_file
+                .strip_prefix(&root)
+                .map(|rel| rel.components().count() < 2)
+                .unwrap_or(true);
+        Some((root, shallow_or_dep))
+    }
+
+    /// Rewrite `params.textDocument.uri` to its canonical file URI so child `aiken lsp`
+    /// never panics when the workspace path contains symlinks.
+    fn canonicalize_doc_params(mut params: Value) -> Value {
+        if let Some(uri) = extract_text_document_uri(&params) {
+            if let Some(path) = uri_to_path(&uri) {
+                if let Some(canon_uri) = path_to_uri(&path) {
+                    if let Some(td) = params.get_mut("textDocument").and_then(Value::as_object_mut)
+                    {
+                        td.insert("uri".to_string(), json!(canon_uri));
+                    }
+                }
+            }
+        }
+        params
     }
 
     fn read_document_text(&self, uri: &str) -> Option<String> {
@@ -289,8 +312,9 @@ impl MuxState {
                     }
                     if let Some((root, is_dep)) = self.project_for_uri(&uri) {
                         if !is_dep {
+                            let child_params = Self::canonicalize_doc_params(params);
                             if let Some(child) = self.ensure_child(&root) {
-                                let _ = child.send_notification("textDocument/didChange", params);
+                                let _ = child.send_notification("textDocument/didChange", child_params);
                             }
                         }
                     }
@@ -306,8 +330,9 @@ impl MuxState {
                     }
                     if let Some((root, is_dep)) = self.project_for_uri(&uri) {
                         if !is_dep {
+                            let child_params = Self::canonicalize_doc_params(params);
                             if let Some(child) = self.ensure_child(&root) {
-                                let _ = child.send_notification("textDocument/didSave", params);
+                                let _ = child.send_notification("textDocument/didSave", child_params);
                             }
                         }
                     }
@@ -319,8 +344,9 @@ impl MuxState {
                     self.open_buffers.remove(&uri);
                     if let Some((root, is_dep)) = self.project_for_uri(&uri) {
                         if !is_dep {
+                            let child_params = Self::canonicalize_doc_params(params);
                             if let Some(child) = self.children.get_mut(&root) {
-                                let _ = child.send_notification("textDocument/didClose", params);
+                                let _ = child.send_notification("textDocument/didClose", child_params);
                             }
                         }
                     }
@@ -405,12 +431,13 @@ impl MuxState {
 
                 if let Some((root, is_dep)) = self.project_for_uri(&uri) {
                     if !is_dep {
+                        let child_params = Self::canonicalize_doc_params(params.clone());
                         if let Some(child) = self.ensure_child(&root) {
                             if child
                                 .send_request(
                                     req_id.clone(),
                                     "textDocument/definition",
-                                    params.clone(),
+                                    child_params,
                                 )
                                 .is_ok()
                             {
@@ -440,9 +467,10 @@ impl MuxState {
                 if let Some(uri) = extract_text_document_uri(&params) {
                     if let Some((root, is_dep)) = self.project_for_uri(&uri) {
                         if !is_dep {
+                            let child_params = Self::canonicalize_doc_params(params);
                             if let Some(child) = self.ensure_child(&root) {
                                 if child
-                                    .send_request(req_id.clone(), "textDocument/hover", params)
+                                    .send_request(req_id.clone(), "textDocument/hover", child_params)
                                     .is_ok()
                                 {
                                     return Ok(true);
@@ -458,12 +486,13 @@ impl MuxState {
                 if let Some(uri) = extract_text_document_uri(&params) {
                     if let Some((root, is_dep)) = self.project_for_uri(&uri) {
                         if !is_dep {
+                            let child_params = Self::canonicalize_doc_params(params);
                             if let Some(child) = self.ensure_child(&root) {
                                 if child
                                     .send_request(
                                         req_id.clone(),
                                         "textDocument/codeAction",
-                                        params,
+                                        child_params,
                                     )
                                     .is_ok()
                                 {
@@ -484,9 +513,10 @@ impl MuxState {
 
                 if let Some((root, is_dep)) = self.project_for_uri(&uri) {
                     if !is_dep {
+                        let child_params = Self::canonicalize_doc_params(params);
                         if let Some(child) = self.ensure_child(&root) {
                             if child
-                                .send_request(req_id.clone(), "textDocument/formatting", params)
+                                .send_request(req_id.clone(), "textDocument/formatting", child_params)
                                 .is_ok()
                             {
                                 return Ok(true);
