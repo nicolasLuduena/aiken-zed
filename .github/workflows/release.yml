@@ -1,0 +1,50 @@
+name: Release aiken-lsp-mux
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            ext: tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-14
+            ext: tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-13
+            ext: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            ext: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build --release --manifest-path lsp-mux/Cargo.toml --target ${{ matrix.target }}
+      - name: Package archive (Unix)
+        if: matrix.ext == 'tar.gz'
+        run: |
+          tar -czf aiken-lsp-mux-${{ matrix.target }}.tar.gz \
+            -C lsp-mux/target/${{ matrix.target }}/release aiken-lsp-mux
+      - name: Package archive (Windows)
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path lsp-mux/target/${{ matrix.target }}/release/aiken-lsp-mux.exe `
+            -DestinationPath aiken-lsp-mux-${{ matrix.target }}.zip
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: aiken-lsp-mux-${{ matrix.target }}.${{ matrix.ext }}

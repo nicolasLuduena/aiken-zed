@@ -1,0 +1,44 @@
+[
+  {
+    "label": "aiken test $ZED_CUSTOM_AIKEN_TEST",
+    "command": "sh",
+    "args": [
+      "-c",
+      "dir=\"$ZED_DIRNAME\"; while [ \"$dir\" != \"/\" ] && [ ! -f \"$dir/aiken.toml\" ]; do dir=\"$(dirname \"$dir\")\"; done; [ -f \"$dir/aiken.toml\" ] || dir=\"$ZED_WORKTREE_ROOT\"; aiken check -m \"$ZED_CUSTOM_AIKEN_TEST\" \"$dir\""
+    ],
+    "tags": ["aiken-test"]
+  },
+  {
+    "label": "aiken bench $ZED_CUSTOM_AIKEN_BENCH",
+    "command": "sh",
+    "args": [
+      "-c",
+      "dir=\"$ZED_DIRNAME\"; while [ \"$dir\" != \"/\" ] && [ ! -f \"$dir/aiken.toml\" ]; do dir=\"$(dirname \"$dir\")\"; done; [ -f \"$dir/aiken.toml\" ] || dir=\"$ZED_WORKTREE_ROOT\"; aiken bench -m \"$ZED_CUSTOM_AIKEN_BENCH\" \"$dir\""
+    ],
+    "tags": ["aiken-bench"]
+  },
+  {
+    "label": "aiken check",
+    "command": "sh",
+    "args": [
+      "-c",
+      "dir=\"$ZED_DIRNAME\"; while [ \"$dir\" != \"/\" ] && [ ! -f \"$dir/aiken.toml\" ]; do dir=\"$(dirname \"$dir\")\"; done; [ -f \"$dir/aiken.toml\" ] || dir=\"$ZED_WORKTREE_ROOT\"; aiken check \"$dir\""
+    ]
+  },
+  {
+    "label": "aiken build",
+    "command": "sh",
+    "args": [
+      "-c",
+      "dir=\"$ZED_DIRNAME\"; while [ \"$dir\" != \"/\" ] && [ ! -f \"$dir/aiken.toml\" ]; do dir=\"$(dirname \"$dir\")\"; done; [ -f \"$dir/aiken.toml\" ] || dir=\"$ZED_WORKTREE_ROOT\"; aiken build \"$dir\""
+    ]
+  },
+  {
+    "label": "aiken docs",
+    "command": "sh",
+    "args": [
+      "-c",
+      "dir=\"$ZED_DIRNAME\"; while [ \"$dir\" != \"/\" ] && [ ! -f \"$dir/aiken.toml\" ]; do dir=\"$(dirname \"$dir\")\"; done; [ -f \"$dir/aiken.toml\" ] || dir=\"$ZED_WORKTREE_ROOT\"; aiken docs \"$dir\""
+    ]
+  }
+]

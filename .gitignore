@@ -1,0 +1,6 @@
+/target/
+/lsp-mux/target/
+/grammars/
+/extension.wasm
+*.wasm
+.DS_Store

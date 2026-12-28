@@ -1,0 +1,15 @@
+id = "aiken"
+name = "Aiken"
+version = "0.1.0"
+schema_version = 1
+authors = ["Nicolas Ludueña <luduena.nicolas.victorio@gmail.com>"]
+description = "Aiken language support for Zed with multi-project LSP, outline, go-to-definition, and Aiken v1.1+ syntax"
+repository = "https://github.com/nicolasLuduena/aiken-zed"
+
+[grammars.aiken]
+repository = "https://github.com/grammar-grove/tree-sitter-aiken"
+rev = "81d4641131402ba5474ccdc3e628ea53738510d7"
+
+[language_servers.aiken]
+name = "Aiken LSP"
+languages = ["Aiken"]
