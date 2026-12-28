@@ -173,7 +173,7 @@ fn multi_project_go_to_def_outline_workspace_symbols_and_hover() {
         "pub fn double_alpha(x: Int) -> Int {\n  x + x\n}\n",
         "use math_alpha.{double_alpha}\n\n\
          pub type AlphaDatum {\n  amount: Int,\n}\n\n\
-         validator alpha_vault {\n  spend(_d: Option<AlphaDatum>, _r: Data, _ref: Data, _tx: Data) {\n    double_alpha(21) == 42\n  }\n}\n\n\
+         validator alpha_vault {\n  spend(_d: Option<AlphaDatum>, _r: Data, _ref: Data, _tx: Data) {\n    let total = double_alpha(21)\n    total == 42\n  }\n}\n\n\
          test alpha_works() {\n  double_alpha(3) == 6\n}\n",
     );
 
@@ -254,13 +254,13 @@ fn multi_project_go_to_def_outline_workspace_symbols_and_hover() {
         }
     }));
 
-    // 3. Go-to-Definition in Project ALPHA (`double_alpha` on line 8, char 6)
+    // 3. Go-to-Definition in Project ALPHA (`double_alpha` on line 8, char 18)
     let def_alpha = lsp.request(
         2,
         "textDocument/definition",
         json!({
             "textDocument": { "uri": alpha_val_uri },
-            "position": { "line": 8, "character": 6 }
+            "position": { "line": 8, "character": 18 }
         }),
     );
     let def_alpha_uri = def_alpha["result"]["uri"]
@@ -419,13 +419,13 @@ fn multi_project_go_to_def_outline_workspace_symbols_and_hover() {
     );
     assert_eq!(typedef_resp["result"]["range"]["start"]["line"], 2);
 
-    // 10d. Signature Help inside `double_alpha(21)` (line 8, char 18)
+    // 10d. Signature Help inside `let total = double_alpha(21)` (line 8, char 30)
     let sig_resp = lsp.request(
         13,
         "textDocument/signatureHelp",
         json!({
             "textDocument": { "uri": alpha_val_uri },
-            "position": { "line": 8, "character": 18 }
+            "position": { "line": 8, "character": 30 }
         }),
     );
     let sig_label = sig_resp["result"]["signatures"][0]["label"]
@@ -436,13 +436,13 @@ fn multi_project_go_to_def_outline_workspace_symbols_and_hover() {
         "expected double_alpha signature help, got: {sig_resp}"
     );
 
-    // 10e. Document Highlights on `double_alpha` in `validators/main.ak` (line 8, char 8)
+    // 10e. Document Highlights on `double_alpha` in `validators/main.ak` (line 8, char 18)
     let hl_resp = lsp.request(
         14,
         "textDocument/documentHighlight",
         json!({
             "textDocument": { "uri": alpha_val_uri },
-            "position": { "line": 8, "character": 8 }
+            "position": { "line": 8, "character": 18 }
         }),
     );
     assert!(
@@ -456,7 +456,7 @@ fn multi_project_go_to_def_outline_workspace_symbols_and_hover() {
         "textDocument/references",
         json!({
             "textDocument": { "uri": alpha_val_uri },
-            "position": { "line": 8, "character": 8 },
+            "position": { "line": 8, "character": 18 },
             "context": { "includeDeclaration": true }
         }),
     );
@@ -477,7 +477,7 @@ fn multi_project_go_to_def_outline_workspace_symbols_and_hover() {
         "textDocument/prepareRename",
         json!({
             "textDocument": { "uri": alpha_val_uri },
-            "position": { "line": 8, "character": 8 }
+            "position": { "line": 8, "character": 18 }
         }),
     );
     assert_eq!(prep_resp["result"]["placeholder"], "double_alpha");
@@ -487,7 +487,7 @@ fn multi_project_go_to_def_outline_workspace_symbols_and_hover() {
         "textDocument/rename",
         json!({
             "textDocument": { "uri": alpha_val_uri },
-            "position": { "line": 8, "character": 8 },
+            "position": { "line": 8, "character": 18 },
             "newName": "twice_alpha"
         }),
     );
@@ -497,7 +497,7 @@ fn multi_project_go_to_def_outline_workspace_symbols_and_hover() {
         "expected rename edits in both lib and validators, got: {rename_resp}"
     );
 
-    // 10h. Inlay Hints on `double_alpha(21)` -> `x:`
+    // 10h. Inlay Hints: BOTH positional param (`x:`) AND compiler-inferred type (`: Int` on `let total = ...`)!
     let inlay_resp = lsp.request(
         18,
         "textDocument/inlayHint",
@@ -505,7 +505,7 @@ fn multi_project_go_to_def_outline_workspace_symbols_and_hover() {
             "textDocument": { "uri": alpha_val_uri },
             "range": {
                 "start": { "line": 0, "character": 0 },
-                "end": { "line": 15, "character": 0 }
+                "end": { "line": 16, "character": 0 }
             }
         }),
     );
@@ -516,8 +516,89 @@ fn multi_project_go_to_def_outline_workspace_symbols_and_hover() {
         .filter_map(|h| h["label"].as_str())
         .collect();
     assert!(
-        inlay_labels.contains(&"x:"),
-        "expected parameter inlay hint `x:`, got: {inlay_resp}"
+        inlay_labels.contains(&"x:") && inlay_labels.contains(&": Int"),
+        "expected both param hint `x:` and inferred type hint `: Int`, got: {inlay_resp}"
+    );
+
+    // 10j. Folding Ranges & Selection Ranges
+    let fold_resp = lsp.request(
+        21,
+        "textDocument/foldingRange",
+        json!({ "textDocument": { "uri": alpha_val_uri } }),
+    );
+    assert!(
+        !fold_resp["result"].as_array().unwrap().is_empty(),
+        "expected folding ranges for alpha_vault, got: {fold_resp}"
+    );
+
+    let sel_resp = lsp.request(
+        22,
+        "textDocument/selectionRange",
+        json!({
+            "textDocument": { "uri": alpha_val_uri },
+            "positions": [{ "line": 8, "character": 20 }]
+        }),
+    );
+    let first_sel = &sel_resp["result"][0];
+    assert!(
+        first_sel.get("range").is_some() && first_sel.get("parent").is_some(),
+        "expected nested selectionRange chain, got: {sel_resp}"
+    );
+
+    // 10k. Call Hierarchy: prepare on `double_alpha`, incomingCalls finds `spend` + `alpha_works`, outgoingCalls from `spend` finds `double_alpha`
+    let prep_ch = lsp.request(
+        23,
+        "textDocument/prepareCallHierarchy",
+        json!({
+            "textDocument": { "uri": alpha_val_uri },
+            "position": { "line": 8, "character": 18 }
+        }),
+    );
+    let ch_item = prep_ch["result"][0].clone();
+    assert_eq!(ch_item["name"], "double_alpha");
+    assert_eq!(ch_item["uri"], alpha_lib_uri);
+
+    let inc_ch = lsp.request(
+        24,
+        "callHierarchy/incomingCalls",
+        json!({ "item": ch_item }),
+    );
+    let caller_names: Vec<&str> = inc_ch["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c.pointer("/from/name").and_then(Value::as_str))
+        .collect();
+    assert!(
+        caller_names.contains(&"spend") && caller_names.contains(&"alpha_works"),
+        "expected spend and alpha_works as incoming callers, got: {inc_ch}"
+    );
+
+    let prep_spend = lsp.request(
+        25,
+        "textDocument/prepareCallHierarchy",
+        json!({
+            "textDocument": { "uri": alpha_val_uri },
+            "position": { "line": 7, "character": 3 }
+        }),
+    );
+    let spend_item = prep_spend["result"][0].clone();
+    assert_eq!(spend_item["name"], "spend");
+
+    let out_ch = lsp.request(
+        26,
+        "callHierarchy/outgoingCalls",
+        json!({ "item": spend_item }),
+    );
+    let callee_names: Vec<&str> = out_ch["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c.pointer("/to/name").and_then(Value::as_str))
+        .collect();
+    assert!(
+        callee_names.contains(&"double_alpha"),
+        "expected double_alpha as outgoing callee of spend, got: {out_ch}"
     );
 
     // 10i. Auto-Import Code Action for unresolved `double_alpha` in a new unsaved file

@@ -1,6 +1,6 @@
 id = "aiken"
 name = "Aiken"
-version = "0.2.0"
+version = "0.3.0"
 schema_version = 1
 authors = ["Nicolas Ludueña <luduena.nicolas.victorio@gmail.com>"]
 description = "Aiken language support for Zed with multi-project LSP, outline, go-to-definition, and Aiken v1.1+ syntax"

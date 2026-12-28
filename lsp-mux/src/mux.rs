@@ -1,3 +1,4 @@
+use crate::call_hierarchy;
 use crate::child::{format_standalone, ChildLsp, MuxEvent};
 use crate::code_actions;
 use crate::completion;
@@ -12,7 +13,9 @@ use crate::references;
 use crate::rename;
 use crate::rpc;
 use crate::signature_help;
+use crate::structure;
 use crate::symbols;
+use crate::type_hints::{self, UntypedBinding};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -22,6 +25,15 @@ use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+struct PendingInlayBatch {
+    client_id: Value,
+    root: PathBuf,
+    canonical_uri: String,
+    hints: Vec<Value>,
+    /// Maps child hover request id -> binding being queried.
+    bindings: HashMap<i64, UntypedBinding>,
+}
+
 struct MuxState {
     aiken_bin: String,
     init_params: Value,
@@ -30,6 +42,13 @@ struct MuxState {
     children: HashMap<PathBuf, ChildLsp>,
     /// Open document contents keyed by normalized file URI.
     open_buffers: HashMap<String, String>,
+    /// Normalized URIs that have unsaved edits (avoid querying stale `aiken lsp` hover offsets).
+    dirty_uris: HashSet<String>,
+    /// Per-project cache of inferred types for untyped `let`/`expect` bindings between saves:
+    /// `project_root -> (canonical_uri, line, name_start_col) -> Option<inferred_type>`.
+    type_hint_cache: HashMap<PathBuf, HashMap<(String, u32, u32), Option<String>>>,
+    next_inlay_batch_id: u64,
+    pending_inlay_batches: HashMap<u64, PendingInlayBatch>,
     /// Tracks recent crash timestamps per project root to prevent tight respawn loops.
     crash_times: HashMap<PathBuf, Vec<Instant>>,
     /// Server-to-client request counter.
@@ -251,6 +270,9 @@ impl MuxState {
                             "prepareProvider": true
                         },
                         "inlayHintProvider": true,
+                        "foldingRangeProvider": true,
+                        "selectionRangeProvider": true,
+                        "callHierarchyProvider": true,
                         "documentFormattingProvider": true,
                         "codeActionProvider": true,
                         "documentSymbolProvider": true,
@@ -314,6 +336,7 @@ impl MuxState {
                     {
                         self.open_buffers.insert(uri.clone(), text.to_string());
                     }
+                    self.dirty_uris.remove(&uri);
                     if let Some((root, is_dep)) = self.project_for_uri(&uri) {
                         if !is_dep {
                             let _ = self.ensure_child(&root);
@@ -330,6 +353,7 @@ impl MuxState {
                     {
                         self.open_buffers.insert(uri.clone(), text.to_string());
                     }
+                    self.dirty_uris.insert(uri.clone());
                     if let Some((root, is_dep)) = self.project_for_uri(&uri) {
                         if !is_dep {
                             let child_params = Self::canonicalize_doc_params(params);
@@ -348,7 +372,9 @@ impl MuxState {
                             self.open_buffers.insert(uri.clone(), disk_text);
                         }
                     }
+                    self.dirty_uris.remove(&uri);
                     if let Some((root, is_dep)) = self.project_for_uri(&uri) {
+                        self.type_hint_cache.remove(&root);
                         if !is_dep {
                             let child_params = Self::canonicalize_doc_params(params);
                             if let Some(child) = self.ensure_child(&root) {
@@ -362,6 +388,7 @@ impl MuxState {
             (None, "textDocument/didClose") => {
                 if let Some(uri) = extract_text_document_uri(&params) {
                     self.open_buffers.remove(&uri);
+                    self.dirty_uris.remove(&uri);
                     if let Some((root, is_dep)) = self.project_for_uri(&uri) {
                         if !is_dep {
                             let child_params = Self::canonicalize_doc_params(params);
@@ -388,6 +415,7 @@ impl MuxState {
                     }
                 }
                 for root in affected_roots {
+                    self.type_hint_cache.remove(&root);
                     if let Some(child) = self.children.get_mut(&root) {
                         let _ = child.send_notification(
                             "workspace/didChangeWatchedFiles",
@@ -668,27 +696,181 @@ impl MuxState {
             }
 
             (Some(req_id), "textDocument/inlayHint") => {
+                let Some(uri) = extract_text_document_uri(&params) else {
+                    self.send_client(&rpc::response_ok(req_id, json!([])))?;
+                    return Ok(true);
+                };
+                let Some(src) = self.read_document_text(&uri) else {
+                    self.send_client(&rpc::response_ok(req_id, json!([])))?;
+                    return Ok(true);
+                };
+                let start_line = params
+                    .pointer("/range/start/line")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32;
+                let end_line = params
+                    .pointer("/range/end/line")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(u32::MAX as u64) as u32;
+
+                let project_info = self.project_for_uri(&uri);
+                let root_opt = project_info.as_ref().map(|(r, _)| r.as_path());
+                let mut hints = inlay_hints::inlay_hints(
+                    &src,
+                    start_line,
+                    end_line,
+                    root_opt,
+                    &self.open_buffers,
+                )
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+
+                // Lazily attach compiler-inferred `: Type` inlay hints for untyped `let`/`expect`
+                // bindings when the buffer matches disk (clean between saves).
+                if !self.dirty_uris.contains(&uri) {
+                    if let Some((root, false)) = project_info {
+                        let canon_uri = uri_to_path(&uri)
+                            .and_then(|p| path_to_uri(&p))
+                            .unwrap_or_else(|| uri.clone());
+                        let untyped =
+                            type_hints::find_untyped_bindings(&src, start_line, end_line);
+                        let mut to_query = Vec::new();
+
+                        for binding in untyped {
+                            let cache_key =
+                                (canon_uri.clone(), binding.line, binding.name_start_col);
+                            if let Some(cached) = self
+                                .type_hint_cache
+                                .get(&root)
+                                .and_then(|m| m.get(&cache_key))
+                            {
+                                if let Some(ty) = cached {
+                                    hints.push(type_hints::build_type_inlay_hint(&binding, ty));
+                                }
+                            } else {
+                                to_query.push(binding);
+                            }
+                        }
+
+                        if !to_query.is_empty() {
+                            let batch_id = self.next_inlay_batch_id;
+                            self.next_inlay_batch_id += 1;
+                            let mut batch_bindings = HashMap::new();
+
+                            if let Some(child) = self.ensure_child(&root) {
+                                for binding in to_query {
+                                    let hover_params = json!({
+                                        "textDocument": { "uri": canon_uri },
+                                        "position": {
+                                            "line": binding.line,
+                                            "character": binding.name_start_col,
+                                        }
+                                    });
+                                    if let Ok(child_id) = child.send_request_as(
+                                        json!(batch_id),
+                                        "textDocument/hover",
+                                        "inlayHint/typeHover",
+                                        hover_params,
+                                    ) {
+                                        batch_bindings.insert(child_id, binding);
+                                    }
+                                }
+                            }
+
+                            if !batch_bindings.is_empty() {
+                                self.pending_inlay_batches.insert(
+                                    batch_id,
+                                    PendingInlayBatch {
+                                        client_id: req_id,
+                                        root,
+                                        canonical_uri: canon_uri,
+                                        hints,
+                                        bindings: batch_bindings,
+                                    },
+                                );
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+
+                Self::sort_inlay_hints(&mut hints);
+                self.send_client(&rpc::response_ok(req_id, Value::Array(hints)))?;
+            }
+
+            (Some(req_id), "textDocument/foldingRange") => {
+                let result = extract_text_document_uri(&params)
+                    .and_then(|uri| self.read_document_text(&uri))
+                    .map(|src| structure::folding_ranges(&src))
+                    .unwrap_or_else(|| json!([]));
+                self.send_client(&rpc::response_ok(req_id, result))?;
+            }
+
+            (Some(req_id), "textDocument/selectionRange") => {
                 let result = extract_text_document_uri(&params)
                     .and_then(|uri| {
                         let src = self.read_document_text(&uri)?;
-                        let start_line = params
-                            .pointer("/range/start/line")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0) as u32;
-                        let end_line = params
-                            .pointer("/range/end/line")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(u32::MAX as u64) as u32;
+                        let positions: Vec<(u32, u32)> = params
+                            .get("positions")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|p| {
+                                        let l = p.get("line")?.as_u64()? as u32;
+                                        let c = p.get("character")?.as_u64()? as u32;
+                                        Some((l, c))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Some(structure::selection_ranges(&src, &positions))
+                    })
+                    .unwrap_or_else(|| json!([]));
+                self.send_client(&rpc::response_ok(req_id, result))?;
+            }
+
+            (Some(req_id), "textDocument/prepareCallHierarchy") => {
+                let result = extract_text_document_uri(&params)
+                    .and_then(|uri| {
+                        let src = self.read_document_text(&uri)?;
+                        let line = params.pointer("/position/line")?.as_u64()? as u32;
+                        let character = params.pointer("/position/character")?.as_u64()? as u32;
                         let root = self.project_for_uri(&uri).map(|(r, _)| r);
-                        Some(inlay_hints::inlay_hints(
+                        Some(call_hierarchy::prepare_call_hierarchy(
                             &src,
-                            start_line,
-                            end_line,
+                            line,
+                            character,
+                            &uri,
                             root.as_deref(),
                             &self.open_buffers,
                         ))
                     })
                     .unwrap_or_else(|| json!([]));
+                self.send_client(&rpc::response_ok(req_id, result))?;
+            }
+
+            (Some(req_id), "callHierarchy/incomingCalls") => {
+                let item = params.get("item").cloned().unwrap_or(Value::Null);
+                let root = item
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .and_then(|u| self.project_for_uri(u))
+                    .map(|(r, _)| r);
+                let result =
+                    call_hierarchy::incoming_calls(&item, root.as_deref(), &self.open_buffers);
+                self.send_client(&rpc::response_ok(req_id, result))?;
+            }
+
+            (Some(req_id), "callHierarchy/outgoingCalls") => {
+                let item = params.get("item").cloned().unwrap_or(Value::Null);
+                let root = item
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .and_then(|u| self.project_for_uri(u))
+                    .map(|(r, _)| r);
+                let result =
+                    call_hierarchy::outgoing_calls(&item, root.as_deref(), &self.open_buffers);
                 self.send_client(&rpc::response_ok(req_id, result))?;
             }
 
@@ -871,6 +1053,38 @@ impl MuxState {
         )
     }
 
+    fn sort_inlay_hints(hints: &mut [Value]) {
+        hints.sort_by_key(|h| {
+            let line = h
+                .pointer("/position/line")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let ch = h
+                .pointer("/position/character")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            (line, ch)
+        });
+    }
+
+    fn request_inlay_hint_refresh(&mut self) {
+        let supports_refresh = self
+            .init_params
+            .pointer("/capabilities/workspace/inlayHint/refreshSupport")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !supports_refresh {
+            return;
+        }
+        let req_id = self.next_server_req_id;
+        self.next_server_req_id += 1;
+        let _ = self.send_client(&rpc::request(
+            json!(req_id),
+            "workspace/inlayHint/refresh",
+            Value::Null,
+        ));
+    }
+
     fn handle_child_message(&mut self, root: PathBuf, mut msg: Value) -> io::Result<()> {
         let method = msg
             .get("method")
@@ -890,6 +1104,50 @@ impl MuxState {
             let Some(pending) = pending else {
                 return Ok(());
             };
+
+            // Internal hover batch used to populate inferred `: Type` inlay hints.
+            if pending.method == "inlayHint/typeHover" {
+                if let Some(batch_id) = pending.client_id.as_u64() {
+                    let inferred = if msg.get("error").is_none() {
+                        msg.get("result")
+                            .and_then(type_hints::parse_hover_type)
+                    } else {
+                        None
+                    };
+
+                    let mut finished_batch = None;
+                    if let Some(batch) = self.pending_inlay_batches.get_mut(&batch_id) {
+                        if let Some(binding) = batch.bindings.remove(&child_id) {
+                            let cache_key = (
+                                batch.canonical_uri.clone(),
+                                binding.line,
+                                binding.name_start_col,
+                            );
+                            self.type_hint_cache
+                                .entry(batch.root.clone())
+                                .or_default()
+                                .insert(cache_key, inferred.clone());
+                            if let Some(ty) = inferred {
+                                batch
+                                    .hints
+                                    .push(type_hints::build_type_inlay_hint(&binding, &ty));
+                            }
+                        }
+                        if batch.bindings.is_empty() {
+                            finished_batch = self.pending_inlay_batches.remove(&batch_id);
+                        }
+                    }
+
+                    if let Some(mut batch) = finished_batch {
+                        Self::sort_inlay_hints(&mut batch.hints);
+                        self.send_client(&rpc::response_ok(
+                            batch.client_id,
+                            Value::Array(batch.hints),
+                        ))?;
+                    }
+                }
+                return Ok(());
+            }
 
             if let Some(err) = msg.get("error") {
                 let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32603) as i32;
@@ -1046,21 +1304,32 @@ impl MuxState {
                     return Ok(());
                 };
                 let label = child.label.clone();
+                let mut is_end = false;
                 if let Some(params) = msg.get_mut("params").and_then(Value::as_object_mut) {
                     if let Some(tok) = params.get("token").cloned() {
                         let mapped = child.namespace_token(&tok);
                         params.insert("token".to_string(), mapped);
                     }
                     if let Some(val) = params.get_mut("value").and_then(Value::as_object_mut) {
-                        if val.get("kind").and_then(Value::as_str) == Some("begin") {
-                            val.insert(
-                                "title".to_string(),
-                                json!(format!("Compiling Aiken ({label})")),
-                            );
+                        match val.get("kind").and_then(Value::as_str) {
+                            Some("begin") => {
+                                val.insert(
+                                    "title".to_string(),
+                                    json!(format!("Compiling Aiken ({label})")),
+                                );
+                            }
+                            Some("end") => {
+                                is_end = true;
+                            }
+                            _ => {}
                         }
                     }
                 }
                 self.send_client(&msg)?;
+                if is_end {
+                    self.type_hint_cache.remove(&root);
+                    self.request_inlay_hint_refresh();
+                }
             }
 
             _ => {
@@ -1073,6 +1342,23 @@ impl MuxState {
     }
 
     fn handle_child_exit(&mut self, root: PathBuf) -> io::Result<()> {
+        self.type_hint_cache.remove(&root);
+        let stale_batch_ids: Vec<u64> = self
+            .pending_inlay_batches
+            .iter()
+            .filter(|(_, b)| b.root == root)
+            .map(|(id, _)| *id)
+            .collect();
+        for batch_id in stale_batch_ids {
+            if let Some(mut batch) = self.pending_inlay_batches.remove(&batch_id) {
+                Self::sort_inlay_hints(&mut batch.hints);
+                let _ = self.send_client(&rpc::response_ok(
+                    batch.client_id,
+                    Value::Array(batch.hints),
+                ));
+            }
+        }
+
         if let Some(mut child) = self.children.remove(&root) {
             if !self.shutdown_requested {
                 eprintln!(
@@ -1085,9 +1371,11 @@ impl MuxState {
                     .push(Instant::now());
             }
 
-            // Fail any in-flight requests cleanly so Zed doesn't hang waiting for responses.
+            // Fail any non-inlay in-flight requests cleanly so Zed doesn't hang waiting for responses.
             for (_, pending) in child.in_flight.drain() {
-                let _ = self.send_client(&rpc::response_ok(pending.client_id, Value::Null));
+                if pending.method != "inlayHint/typeHover" {
+                    let _ = self.send_client(&rpc::response_ok(pending.client_id, Value::Null));
+                }
             }
 
             // Clear stale diagnostics from the exited child.
@@ -1125,6 +1413,10 @@ pub fn run(aiken_bin: String) -> io::Result<()> {
         discovered_projects: Vec::new(),
         children: HashMap::new(),
         open_buffers: HashMap::new(),
+        dirty_uris: HashSet::new(),
+        type_hint_cache: HashMap::new(),
+        next_inlay_batch_id: 1,
+        pending_inlay_batches: HashMap::new(),
         crash_times: HashMap::new(),
         next_server_req_id: 1,
         forwarded_server_reqs: HashMap::new(),

@@ -1,3 +1,4 @@
+mod call_hierarchy;
 mod child;
 mod code_actions;
 mod completion;
@@ -10,7 +11,9 @@ mod references;
 mod rename;
 mod rpc;
 mod signature_help;
+mod structure;
 mod symbols;
+mod type_hints;
 
 use std::env;
 use std::process::ExitCode;

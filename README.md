@@ -14,7 +14,9 @@ Modern **Aiken** language extension for the [Zed](https://zed.dev) editor, built
   - **Signature Help (`textDocument/signatureHelp`)** with active parameter tracking, labeled arguments, and `|>` pipeline support.
   - **Find All References (`textDocument/references`)** across the owning project and **Document Highlights (`textDocument/documentHighlight`)**.
   - **Rename Symbol (`textDocument/rename` + `prepareRename`)** across files (updating definitions, call sites, and `use` imports while respecting Aiken casing and read-only dependencies).
-  - **Inlay Hints (`textDocument/inlayHint`)** for positional call parameter names (with `|>` pipeline awareness).
+  - **Inlay Hints (`textDocument/inlayHint`)** for both positional call parameter names (with `|>` pipeline awareness) and compiler-inferred `: Type` hints on untyped `let` / `expect` bindings (lazily queried from `aiken lsp` and cached between saves).
+  - **Smart Selection (`textDocument/selectionRange`) & Folding Ranges (`textDocument/foldingRange`)** for import blocks, doc/line comment blocks, and nested expressions/blocks.
+  - **Call Hierarchy (`textDocument/prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`)** tracing callers and callees across validators, handlers, functions, tests, benchmarks, and dependencies.
   - **Auto-Import Code Actions (`textDocument/codeAction`)** merging cleanly into existing `use` statements or inserting new imports.
   - Fixes `aiken lsp`'s quadruple-slash `file:////` URI bug on Linux/macOS so cross-module and dependency jumps work reliably in Zed.
   - Standalone formatting for scratch `.ak` files outside any project via `aiken fmt --stdin`.
