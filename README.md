@@ -9,9 +9,14 @@ Modern **Aiken** language extension for the [Zed](https://zed.dev) editor, built
   - Project-wide symbol search (`workspace/symbol`, `Cmd+T` / `Ctrl+T`) across every Aiken project in your workspace.
   - Tree-sitter text objects (`textobjects.scm`) for functions, validators, types, and comments.
 - **Go to Definition & Full LSP**
-  - Type-checked Go to Definition (`textDocument/definition`), Hover, Live Diagnostics, Formatting, and Code Actions / Quickfixes powered by your installed `aiken lsp`.
+  - Type-checked Go to Definition (`textDocument/definition`), Go to Type Definition (`textDocument/typeDefinition`), Hover (with source/doc fallback for type annotations, imports, and `build/packages/*`), Live Diagnostics, Formatting, and Code Actions / Quickfixes powered by your installed `aiken lsp`.
+  - **Autocompletion (`textDocument/completion`)** for `use` module paths, unqualified `{...}` exports, qualified `alias.member` accesses, local bindings, and Aiken v1.1+ keywords.
+  - **Signature Help (`textDocument/signatureHelp`)** with active parameter tracking, labeled arguments, and `|>` pipeline support.
+  - **Find All References (`textDocument/references`)** across the owning project and **Document Highlights (`textDocument/documentHighlight`)**.
+  - **Rename Symbol (`textDocument/rename` + `prepareRename`)** across files (updating definitions, call sites, and `use` imports while respecting Aiken casing and read-only dependencies).
+  - **Inlay Hints (`textDocument/inlayHint`)** for positional call parameter names (with `|>` pipeline awareness).
+  - **Auto-Import Code Actions (`textDocument/codeAction`)** merging cleanly into existing `use` statements or inserting new imports.
   - Fixes `aiken lsp`'s quadruple-slash `file:////` URI bug on Linux/macOS so cross-module and dependency jumps work reliably in Zed.
-  - Fallback Go to Definition on `use foo/bar` module imports and inside `build/packages/*` dependency files (without crashing `aiken lsp`).
   - Standalone formatting for scratch `.ak` files outside any project via `aiken fmt --stdin`.
 - **Multiple Projects Support (Monorepo + Multi-Root Workspaces)**
   - Powered by `aiken-lsp-mux` (in [`lsp-mux/`](lsp-mux/)), a lightweight Rust LSP multiplexer that wraps your installed `aiken lsp`.

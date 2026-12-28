@@ -1,10 +1,17 @@
 use crate::child::{format_standalone, ChildLsp, MuxEvent};
+use crate::code_actions;
+use crate::completion;
+use crate::hover_ext;
+use crate::inlay_hints;
 use crate::project::{
     discover_workspace_projects, extract_text_document_uri, extract_workspace_roots,
     find_project_root, is_dependency_file, normalize_file_uri, normalize_uris_in_value,
     path_to_uri, project_label, uri_to_path,
 };
+use crate::references;
+use crate::rename;
 use crate::rpc;
+use crate::signature_help;
 use crate::symbols;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -230,7 +237,20 @@ impl MuxState {
                             "save": { "includeText": false }
                         },
                         "definitionProvider": true,
+                        "typeDefinitionProvider": true,
                         "hoverProvider": true,
+                        "completionProvider": {
+                            "triggerCharacters": [".", "/", "{"]
+                        },
+                        "signatureHelpProvider": {
+                            "triggerCharacters": ["(", ","]
+                        },
+                        "referencesProvider": true,
+                        "documentHighlightProvider": true,
+                        "renameProvider": {
+                            "prepareProvider": true
+                        },
+                        "inlayHintProvider": true,
                         "documentFormattingProvider": true,
                         "codeActionProvider": true,
                         "documentSymbolProvider": true,
@@ -464,30 +484,221 @@ impl MuxState {
             }
 
             (Some(req_id), "textDocument/hover") => {
-                if let Some(uri) = extract_text_document_uri(&params) {
-                    if let Some((root, is_dep)) = self.project_for_uri(&uri) {
-                        if !is_dep {
-                            let child_params = Self::canonicalize_doc_params(params);
-                            if let Some(child) = self.ensure_child(&root) {
-                                if child
-                                    .send_request(req_id.clone(), "textDocument/hover", child_params)
-                                    .is_ok()
-                                {
-                                    return Ok(true);
-                                }
+                let Some(uri) = extract_text_document_uri(&params) else {
+                    self.send_client(&rpc::response_ok(req_id, Value::Null))?;
+                    return Ok(true);
+                };
+
+                let project_info = self.project_for_uri(&uri);
+                if let Some((ref root, is_dep)) = project_info {
+                    if !is_dep {
+                        let child_params = Self::canonicalize_doc_params(params.clone());
+                        if let Some(child) = self.ensure_child(root) {
+                            if child
+                                .send_request(req_id.clone(), "textDocument/hover", child_params)
+                                .is_ok()
+                            {
+                                return Ok(true);
                             }
                         }
                     }
                 }
-                self.send_client(&rpc::response_ok(req_id, Value::Null))?;
+
+                let root_opt = project_info.as_ref().map(|(r, _)| r.as_path());
+                let fallback = self.run_fallback_hover(&uri, &params, root_opt);
+                self.send_client(&rpc::response_ok(
+                    req_id,
+                    fallback.unwrap_or(Value::Null),
+                ))?;
+            }
+
+            (Some(req_id), "textDocument/typeDefinition") => {
+                let Some(uri) = extract_text_document_uri(&params) else {
+                    self.send_client(&rpc::response_ok(req_id, Value::Null))?;
+                    return Ok(true);
+                };
+
+                let project_info = self.project_for_uri(&uri);
+                if let Some((ref root, is_dep)) = project_info {
+                    if !is_dep {
+                        let child_params = Self::canonicalize_doc_params(params.clone());
+                        if let Some(child) = self.ensure_child(root) {
+                            if child
+                                .send_request_as(
+                                    req_id.clone(),
+                                    "textDocument/hover",
+                                    "textDocument/typeDefinition",
+                                    child_params,
+                                )
+                                .is_ok()
+                            {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+
+                let root_opt = project_info.as_ref().map(|(r, _)| r.as_path());
+                let loc = self.run_type_definition(None, &uri, &params, root_opt);
+                self.send_client(&rpc::response_ok(req_id, loc.unwrap_or(Value::Null)))?;
+            }
+
+            (Some(req_id), "textDocument/completion") => {
+                let result = extract_text_document_uri(&params)
+                    .and_then(|uri| {
+                        let src = self.read_document_text(&uri)?;
+                        let line = params.pointer("/position/line")?.as_u64()? as u32;
+                        let character = params.pointer("/position/character")?.as_u64()? as u32;
+                        let root = self.project_for_uri(&uri).map(|(r, _)| r);
+                        Some(completion::completions(
+                            &src,
+                            line,
+                            character,
+                            root.as_deref(),
+                            &self.open_buffers,
+                        ))
+                    })
+                    .unwrap_or_else(|| json!([]));
+                self.send_client(&rpc::response_ok(req_id, result))?;
+            }
+
+            (Some(req_id), "textDocument/signatureHelp") => {
+                let result = extract_text_document_uri(&params)
+                    .and_then(|uri| {
+                        let src = self.read_document_text(&uri)?;
+                        let line = params.pointer("/position/line")?.as_u64()? as u32;
+                        let character = params.pointer("/position/character")?.as_u64()? as u32;
+                        let root = self.project_for_uri(&uri).map(|(r, _)| r);
+                        signature_help::signature_help(
+                            &src,
+                            line,
+                            character,
+                            root.as_deref(),
+                            &self.open_buffers,
+                        )
+                    })
+                    .unwrap_or(Value::Null);
+                self.send_client(&rpc::response_ok(req_id, result))?;
+            }
+
+            (Some(req_id), "textDocument/documentHighlight") => {
+                let result = extract_text_document_uri(&params)
+                    .and_then(|uri| {
+                        let src = self.read_document_text(&uri)?;
+                        let line = params.pointer("/position/line")?.as_u64()? as u32;
+                        let character = params.pointer("/position/character")?.as_u64()? as u32;
+                        Some(references::document_highlights(&src, line, character))
+                    })
+                    .unwrap_or_else(|| json!([]));
+                self.send_client(&rpc::response_ok(req_id, result))?;
+            }
+
+            (Some(req_id), "textDocument/references") => {
+                let result = extract_text_document_uri(&params)
+                    .and_then(|uri| {
+                        let src = self.read_document_text(&uri)?;
+                        let line = params.pointer("/position/line")?.as_u64()? as u32;
+                        let character = params.pointer("/position/character")?.as_u64()? as u32;
+                        let include_decl = params
+                            .pointer("/context/includeDeclaration")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        let root = self.project_for_uri(&uri).map(|(r, _)| r);
+                        Some(references::find_references(
+                            &src,
+                            line,
+                            character,
+                            &uri,
+                            root.as_deref(),
+                            &self.open_buffers,
+                            include_decl,
+                        ))
+                    })
+                    .unwrap_or_else(|| json!([]));
+                self.send_client(&rpc::response_ok(req_id, result))?;
+            }
+
+            (Some(req_id), "textDocument/prepareRename") => {
+                let result = extract_text_document_uri(&params)
+                    .and_then(|uri| {
+                        let src = self.read_document_text(&uri)?;
+                        let line = params.pointer("/position/line")?.as_u64()? as u32;
+                        let character = params.pointer("/position/character")?.as_u64()? as u32;
+                        let root = self.project_for_uri(&uri).map(|(r, _)| r);
+                        rename::prepare_rename(&src, line, character, &uri, root.as_deref())
+                    })
+                    .unwrap_or(Value::Null);
+                self.send_client(&rpc::response_ok(req_id, result))?;
+            }
+
+            (Some(req_id), "textDocument/rename") => {
+                let Some(uri) = extract_text_document_uri(&params) else {
+                    self.send_client(&rpc::response_err(req_id, -32602, "missing textDocument.uri"))?;
+                    return Ok(true);
+                };
+                let Some(new_name) = params.get("newName").and_then(Value::as_str) else {
+                    self.send_client(&rpc::response_err(req_id, -32602, "missing newName"))?;
+                    return Ok(true);
+                };
+                let Some(src) = self.read_document_text(&uri) else {
+                    self.send_client(&rpc::response_ok(req_id, Value::Null))?;
+                    return Ok(true);
+                };
+                let line = params
+                    .pointer("/position/line")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32;
+                let character = params
+                    .pointer("/position/character")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32;
+                let root = self.project_for_uri(&uri).map(|(r, _)| r);
+                match rename::rename_symbol(
+                    &src,
+                    line,
+                    character,
+                    &uri,
+                    new_name,
+                    root.as_deref(),
+                    &self.open_buffers,
+                ) {
+                    Ok(edit) => self.send_client(&rpc::response_ok(req_id, edit))?,
+                    Err(msg) => self.send_client(&rpc::response_err(req_id, -32602, msg))?,
+                }
+            }
+
+            (Some(req_id), "textDocument/inlayHint") => {
+                let result = extract_text_document_uri(&params)
+                    .and_then(|uri| {
+                        let src = self.read_document_text(&uri)?;
+                        let start_line = params
+                            .pointer("/range/start/line")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as u32;
+                        let end_line = params
+                            .pointer("/range/end/line")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(u32::MAX as u64) as u32;
+                        let root = self.project_for_uri(&uri).map(|(r, _)| r);
+                        Some(inlay_hints::inlay_hints(
+                            &src,
+                            start_line,
+                            end_line,
+                            root.as_deref(),
+                            &self.open_buffers,
+                        ))
+                    })
+                    .unwrap_or_else(|| json!([]));
+                self.send_client(&rpc::response_ok(req_id, result))?;
             }
 
             (Some(req_id), "textDocument/codeAction") => {
                 if let Some(uri) = extract_text_document_uri(&params) {
-                    if let Some((root, is_dep)) = self.project_for_uri(&uri) {
+                    let project_info = self.project_for_uri(&uri);
+                    if let Some((ref root, is_dep)) = project_info {
                         if !is_dep {
-                            let child_params = Self::canonicalize_doc_params(params);
-                            if let Some(child) = self.ensure_child(&root) {
+                            let child_params = Self::canonicalize_doc_params(params.clone());
+                            if let Some(child) = self.ensure_child(root) {
                                 if child
                                     .send_request(
                                         req_id.clone(),
@@ -501,6 +712,11 @@ impl MuxState {
                             }
                         }
                     }
+
+                    let root_opt = project_info.as_ref().map(|(r, _)| r.as_path());
+                    let actions = self.run_auto_import_code_actions(&uri, &params, root_opt);
+                    self.send_client(&rpc::response_ok(req_id, Value::Array(actions)))?;
+                    return Ok(true);
                 }
                 self.send_client(&rpc::response_ok(req_id, json!([])))?;
             }
@@ -578,6 +794,83 @@ impl MuxState {
         symbols::resolve_fallback_definition(&src, line, character, uri, project_root)
     }
 
+    fn run_fallback_hover(
+        &self,
+        uri: &str,
+        params: &Value,
+        project_root: Option<&std::path::Path>,
+    ) -> Option<Value> {
+        let src = self.read_document_text(uri)?;
+        let line = params.pointer("/position/line")?.as_u64()? as u32;
+        let character = params.pointer("/position/character")?.as_u64()? as u32;
+        hover_ext::fallback_hover(&src, line, character, project_root, &self.open_buffers)
+    }
+
+    fn run_type_definition(
+        &self,
+        hover_result: Option<&Value>,
+        uri: &str,
+        params: &Value,
+        project_root: Option<&std::path::Path>,
+    ) -> Option<Value> {
+        let src = self.read_document_text(uri)?;
+        let line = params.pointer("/position/line")?.as_u64()? as u32;
+        let character = params.pointer("/position/character")?.as_u64()? as u32;
+        hover_ext::resolve_type_definition(
+            hover_result,
+            &src,
+            line,
+            character,
+            uri,
+            project_root,
+            &self.open_buffers,
+        )
+    }
+
+    fn run_auto_import_code_actions(
+        &self,
+        uri: &str,
+        params: &Value,
+        project_root: Option<&std::path::Path>,
+    ) -> Vec<Value> {
+        let Some(src) = self.read_document_text(uri) else {
+            return Vec::new();
+        };
+        let start_line = params
+            .pointer("/range/start/line")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32;
+        let start_char = params
+            .pointer("/range/start/character")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32;
+        let end_line = params
+            .pointer("/range/end/line")
+            .and_then(Value::as_u64)
+            .unwrap_or(start_line as u64) as u32;
+        let end_char = params
+            .pointer("/range/end/character")
+            .and_then(Value::as_u64)
+            .unwrap_or(start_char as u64) as u32;
+        let diagnostics: Vec<Value> = params
+            .pointer("/context/diagnostics")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        code_actions::auto_import_code_actions(
+            &src,
+            start_line,
+            start_char,
+            end_line,
+            end_char,
+            &diagnostics,
+            uri,
+            project_root,
+            &self.open_buffers,
+        )
+    }
+
     fn handle_child_message(&mut self, root: PathBuf, mut msg: Value) -> io::Result<()> {
         let method = msg
             .get("method")
@@ -631,6 +924,46 @@ impl MuxState {
                         {
                             result = fallback;
                         }
+                    }
+                }
+            } else if pending.method == "textDocument/hover" && result.is_null() {
+                if let Some(uri) = extract_text_document_uri(&pending.params) {
+                    if let Some(fallback) =
+                        self.run_fallback_hover(&uri, &pending.params, Some(&root))
+                    {
+                        result = fallback;
+                    }
+                }
+            } else if pending.method == "textDocument/typeDefinition" {
+                let hover_opt = if result.is_null() {
+                    None
+                } else {
+                    Some(&result)
+                };
+                result = extract_text_document_uri(&pending.params)
+                    .and_then(|uri| {
+                        self.run_type_definition(hover_opt, &uri, &pending.params, Some(&root))
+                    })
+                    .unwrap_or(Value::Null);
+            } else if pending.method == "textDocument/codeAction" {
+                if let Some(uri) = extract_text_document_uri(&pending.params) {
+                    let extra = self.run_auto_import_code_actions(&uri, &pending.params, Some(&root));
+                    if !extra.is_empty() {
+                        let mut merged = result.as_array().cloned().unwrap_or_default();
+                        let existing_titles: HashSet<String> = merged
+                            .iter()
+                            .filter_map(|a| a.get("title").and_then(Value::as_str).map(str::to_string))
+                            .collect();
+                        for action in extra {
+                            let title = action
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if !existing_titles.contains(title) {
+                                merged.push(action);
+                            }
+                        }
+                        result = Value::Array(merged);
                     }
                 }
             }

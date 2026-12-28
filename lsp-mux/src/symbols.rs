@@ -38,7 +38,7 @@ pub struct Range {
 }
 
 impl Range {
-    fn to_json(self) -> Value {
+    pub fn to_json(self) -> Value {
         json!({
             "start": { "line": self.start.line, "character": self.start.character },
             "end": { "line": self.end.line, "character": self.end.character },

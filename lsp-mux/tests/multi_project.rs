@@ -364,7 +364,202 @@ fn multi_project_go_to_def_outline_workspace_symbols_and_hover() {
         "expected formatted Aiken output, got: {fmt_resp}"
     );
 
-    // 10. Live diagnostics on save in Project ALPHA without affecting Project BETA
+    // 10. End-to-end test of ALL 8 extended LSP features over JSON-RPC stdio!
+    // 10a. Autocompletion (import path + unqualified items + qualified member)
+    let comp_import = lsp.request(
+        10,
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": alpha_val_uri },
+            "position": { "line": 0, "character": 8 }
+        }),
+    );
+    let comp_labels: Vec<&str> = comp_import["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["label"].as_str())
+        .collect();
+    assert!(
+        comp_labels.contains(&"math_alpha"),
+        "expected math_alpha in import completions, got: {comp_labels:?}"
+    );
+
+    // 10b. Hover fallback on type annotation `AlphaDatum` (line 7, char 22)
+    let hover_type = lsp.request(
+        11,
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": alpha_val_uri },
+            "position": { "line": 7, "character": 22 }
+        }),
+    );
+    let hover_type_val = hover_type["result"]["contents"]["value"]
+        .as_str()
+        .or_else(|| hover_type["result"]["contents"].as_str())
+        .unwrap_or("");
+    assert!(
+        hover_type_val.contains("AlphaDatum"),
+        "expected AlphaDatum in fallback hover, got: {hover_type}"
+    );
+
+    // 10c. Go to Type Definition on `_d` parameter (typed as `Option<AlphaDatum>`, line 7, char 9)
+    let typedef_resp = lsp.request(
+        12,
+        "textDocument/typeDefinition",
+        json!({
+            "textDocument": { "uri": alpha_val_uri },
+            "position": { "line": 7, "character": 9 }
+        }),
+    );
+    assert_eq!(
+        typedef_resp["result"]["uri"].as_str(),
+        Some(alpha_val_uri.as_str()),
+        "expected typeDefinition to resolve AlphaDatum, got: {typedef_resp}"
+    );
+    assert_eq!(typedef_resp["result"]["range"]["start"]["line"], 2);
+
+    // 10d. Signature Help inside `double_alpha(21)` (line 8, char 18)
+    let sig_resp = lsp.request(
+        13,
+        "textDocument/signatureHelp",
+        json!({
+            "textDocument": { "uri": alpha_val_uri },
+            "position": { "line": 8, "character": 18 }
+        }),
+    );
+    let sig_label = sig_resp["result"]["signatures"][0]["label"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        sig_label.contains("double_alpha") && sig_label.contains("x: Int"),
+        "expected double_alpha signature help, got: {sig_resp}"
+    );
+
+    // 10e. Document Highlights on `double_alpha` in `validators/main.ak` (line 8, char 8)
+    let hl_resp = lsp.request(
+        14,
+        "textDocument/documentHighlight",
+        json!({
+            "textDocument": { "uri": alpha_val_uri },
+            "position": { "line": 8, "character": 8 }
+        }),
+    );
+    assert!(
+        hl_resp["result"].as_array().unwrap().len() >= 3,
+        "expected >=3 highlights for double_alpha, got: {hl_resp}"
+    );
+
+    // 10f. Cross-file Find References on `double_alpha` (finds both lib/math_alpha.ak and validators/main.ak)
+    let refs_resp = lsp.request(
+        15,
+        "textDocument/references",
+        json!({
+            "textDocument": { "uri": alpha_val_uri },
+            "position": { "line": 8, "character": 8 },
+            "context": { "includeDeclaration": true }
+        }),
+    );
+    let ref_uris: Vec<&str> = refs_resp["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l["uri"].as_str())
+        .collect();
+    assert!(
+        ref_uris.contains(&alpha_lib_uri.as_str()) && ref_uris.contains(&alpha_val_uri.as_str()),
+        "expected cross-file references in both lib and validators, got: {ref_uris:?}"
+    );
+
+    // 10g. Prepare Rename + Rename `double_alpha` -> `twice_alpha` across files
+    let prep_resp = lsp.request(
+        16,
+        "textDocument/prepareRename",
+        json!({
+            "textDocument": { "uri": alpha_val_uri },
+            "position": { "line": 8, "character": 8 }
+        }),
+    );
+    assert_eq!(prep_resp["result"]["placeholder"], "double_alpha");
+
+    let rename_resp = lsp.request(
+        17,
+        "textDocument/rename",
+        json!({
+            "textDocument": { "uri": alpha_val_uri },
+            "position": { "line": 8, "character": 8 },
+            "newName": "twice_alpha"
+        }),
+    );
+    let changes = rename_resp["result"]["changes"].as_object().unwrap();
+    assert!(
+        changes.contains_key(&alpha_lib_uri) && changes.contains_key(&alpha_val_uri),
+        "expected rename edits in both lib and validators, got: {rename_resp}"
+    );
+
+    // 10h. Inlay Hints on `double_alpha(21)` -> `x:`
+    let inlay_resp = lsp.request(
+        18,
+        "textDocument/inlayHint",
+        json!({
+            "textDocument": { "uri": alpha_val_uri },
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 15, "character": 0 }
+            }
+        }),
+    );
+    let inlay_labels: Vec<&str> = inlay_resp["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["label"].as_str())
+        .collect();
+    assert!(
+        inlay_labels.contains(&"x:"),
+        "expected parameter inlay hint `x:`, got: {inlay_resp}"
+    );
+
+    // 10i. Auto-Import Code Action for unresolved `double_alpha` in a new unsaved file
+    let unimported_path = alpha_dir.join("lib/caller.ak");
+    fs::write(&unimported_path, "pub fn run() -> Int {\n  double_alpha(5)\n}\n").unwrap();
+    let unimported_uri = file_uri(&unimported_path);
+    lsp.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": unimported_uri,
+                "languageId": "aiken",
+                "version": 1,
+                "text": "pub fn run() -> Int {\n  double_alpha(5)\n}\n"
+            }
+        }
+    }));
+    let ca_resp = lsp.request(
+        19,
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": unimported_uri },
+            "range": {
+                "start": { "line": 1, "character": 4 },
+                "end": { "line": 1, "character": 14 }
+            },
+            "context": { "diagnostics": [] }
+        }),
+    );
+    let ca_titles: Vec<&str> = ca_resp["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["title"].as_str())
+        .collect();
+    assert!(
+        ca_titles.iter().any(|t| t.contains("Import double_alpha from math_alpha")),
+        "expected auto-import quickfix for double_alpha, got: {ca_titles:?}"
+    );
+
+    // 11. Live diagnostics on save in Project ALPHA without affecting Project BETA
     let broken_alpha = "pub fn double_alpha(x: Int) -> Int {\n  \"not_an_int\"\n}\n";
     fs::write(alpha_dir.join("lib/math_alpha.ak"), broken_alpha).unwrap();
     lsp.send(&json!({
@@ -377,7 +572,7 @@ fn multi_project_go_to_def_outline_workspace_symbols_and_hover() {
 
     // Trigger a harmless request to pump notifications and check publishDiagnostics
     let _ = lsp.request(
-        9,
+        20,
         "textDocument/hover",
         json!({
             "textDocument": { "uri": alpha_lib_uri },

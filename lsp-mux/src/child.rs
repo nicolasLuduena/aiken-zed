@@ -166,17 +166,27 @@ impl ChildLsp {
         method: &str,
         params: Value,
     ) -> io::Result<i64> {
+        self.send_request_as(client_id, method, method, params)
+    }
+
+    pub fn send_request_as(
+        &mut self,
+        client_id: Value,
+        wire_method: &str,
+        logical_method: &str,
+        params: Value,
+    ) -> io::Result<i64> {
         let child_id = self.next_id;
         self.next_id += 1;
 
-        let req = rpc::request(json!(child_id), method, params.clone());
+        let req = rpc::request(json!(child_id), wire_method, params.clone());
         rpc::write_message(&mut self.stdin, &req)?;
 
         self.in_flight.insert(
             child_id,
             PendingRequest {
                 client_id,
-                method: method.to_string(),
+                method: logical_method.to_string(),
                 params,
             },
         );

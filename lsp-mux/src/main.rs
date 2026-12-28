@@ -1,7 +1,15 @@
 mod child;
+mod code_actions;
+mod completion;
+mod hover_ext;
+mod index;
+mod inlay_hints;
 mod mux;
 mod project;
+mod references;
+mod rename;
 mod rpc;
+mod signature_help;
 mod symbols;
 
 use std::env;

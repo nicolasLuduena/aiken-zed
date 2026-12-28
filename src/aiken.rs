@@ -215,33 +215,44 @@ impl zed::Extension for AikenExtension {
         completion: zed::lsp::Completion,
     ) -> Option<zed::CodeLabel> {
         let name = &completion.label;
-        let ty = strip_newlines_from_detail(&completion.detail?);
-        let let_binding = "let a";
-        let colon = ": ";
-        let assignment = " = ";
-        let call = match completion.kind? {
-            CompletionKind::Function | CompletionKind::Constructor => "()",
-            _ => "",
+        let highlight = match completion.kind {
+            Some(CompletionKind::Function) => Some("function"),
+            Some(CompletionKind::Method) => Some("function.method"),
+            Some(CompletionKind::Constructor) | Some(CompletionKind::EnumMember) => {
+                Some("constructor")
+            }
+            Some(CompletionKind::Struct)
+            | Some(CompletionKind::Enum)
+            | Some(CompletionKind::Interface)
+            | Some(CompletionKind::Class)
+            | Some(CompletionKind::TypeParameter) => Some("type"),
+            Some(CompletionKind::Constant) => Some("constant"),
+            Some(CompletionKind::Field) | Some(CompletionKind::Property) => Some("property"),
+            Some(CompletionKind::Module) => Some("module"),
+            Some(CompletionKind::Keyword) => Some("keyword"),
+            Some(CompletionKind::Variable) => Some("variable"),
+            _ => None,
         };
-        let code = format!("{let_binding}{colon}{ty}{assignment}{name}{call}");
+
+        let mut spans = vec![CodeLabelSpan::Literal(CodeLabelSpanLiteral {
+            text: name.clone(),
+            highlight_name: highlight.map(str::to_string),
+        })];
+
+        if let Some(detail) = completion.detail.as_deref() {
+            let compact = strip_newlines_from_detail(detail);
+            if !compact.is_empty() && compact != *name {
+                spans.push(CodeLabelSpan::Literal(CodeLabelSpanLiteral {
+                    text: format!("  {compact}"),
+                    highlight_name: Some("comment".to_string()),
+                }));
+            }
+        }
 
         Some(CodeLabel {
-            spans: vec![
-                CodeLabelSpan::code_range({
-                    let start = let_binding.len() + colon.len() + ty.len() + assignment.len();
-                    start..start + name.len()
-                }),
-                CodeLabelSpan::code_range({
-                    let start = let_binding.len();
-                    start..start + colon.len()
-                }),
-                CodeLabelSpan::code_range({
-                    let start = let_binding.len() + colon.len();
-                    start..start + ty.len()
-                }),
-            ],
+            code: String::new(),
+            spans,
             filter_range: (0..name.len()).into(),
-            code,
         })
     }
 
